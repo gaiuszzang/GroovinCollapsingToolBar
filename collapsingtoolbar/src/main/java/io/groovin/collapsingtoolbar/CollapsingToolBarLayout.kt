@@ -16,18 +16,18 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.rememberScrollableState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.lazy.LazyLayoutScrollScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.layout.LazyLayoutScrollScope as LazyScrollScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -42,7 +42,9 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -54,14 +56,18 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.util.fastSumBy
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 sealed class CollapsingOption(
     val collapsingWhenTop: Boolean,
@@ -88,6 +94,10 @@ data class ToolBarCollapsedInfo(
 class CollapsingToolBarLayoutToolBarScope(
     private val toolBarState: CollapsingToolBarState
 ) {
+    internal val scrollEnabled by derivedStateOf(structuralEqualityPolicy()) {
+        !toolBarState.collapsingOption.collapsingWhenTop || toolBarState.progress < 1f
+    }
+
     val collapsedInfo: ToolBarCollapsedInfo
         get() = ToolBarCollapsedInfo(toolBarState.progress, toolBarState.toolBarHeight)
     fun Modifier.toolBarScrollable(): Modifier =
@@ -112,7 +122,7 @@ class CollapsingToolBarLayoutToolBarScope(
                         }
                     }
                 },
-                enabled = (!toolBarState.collapsingOption.collapsingWhenTop || collapsedInfo.progress < 1f)
+                enabled = scrollEnabled
             )
         }
 
@@ -120,60 +130,94 @@ class CollapsingToolBarLayoutToolBarScope(
         this
             .fillMaxHeight()
             .requiredHeight(maxHeight)
-            .offset(y = -(toolBarState.toolBarMaxHeight - collapsedInfo.toolBarHeight) / 2)
+            .offset {
+                IntOffset(0, (-(toolBarState.toolBarMaxHeight - toolBarState.toolBarHeight) / 2).roundToPx())
+            }
 }
 
 class CollapsingToolBarLayoutContentScope(
     private val state: CollapsingToolBarState
 ) {
     suspend fun ScrollableState.scrollWithToolBarBy(value: Float) {
-        val consumedOffset = state.onPreScroll(Offset(0f, -value))
-        val consumed = scrollBy(value + consumedOffset.y)
-        state.onPostScroll(Offset(0f, -consumed), Offset(0f, -(value - consumed)))
+        scroll { scrollWithToolBarByInScope(value) }
     }
 
-    suspend fun ScrollableState.animateScrollWithToolBarBy(value: Float, animationSpec: AnimationSpec<Float> = spring()) {
-        val millisToNanos = 1_000_000L
-        val duration = 8L //8ms
+    private fun ScrollScope.scrollWithToolBarByInScope(value: Float) {
+        val consumedOffset = state.onPreScroll(Offset(0f, -value))
+        val remaining = value + consumedOffset.y
+        val consumed = scrollBy(remaining)
+        state.onPostScroll(Offset(0f, -consumed), Offset(0f, -(remaining - consumed)))
+    }
+
+    suspend fun ScrollableState.animateScrollWithToolBarBy(value: Float, animationSpec: AnimationSpec<Float> = spring()) = scroll {
         val vectorConverter = Float.VectorConverter
         val vectorAnimationSpec = animationSpec.vectorize(vectorConverter)
-        val durationNanos = vectorAnimationSpec.getDurationNanos(vectorConverter.convertToVector(0f), vectorConverter.convertToVector(value), vectorConverter.convertToVector(0f))
+        val initialVector = vectorConverter.convertToVector(0f)
+        val targetVector = vectorConverter.convertToVector(value)
+        val initialVelocity = vectorConverter.convertToVector(0f)
+        val durationNanos = vectorAnimationSpec.getDurationNanos(initialVector, targetVector, initialVelocity)
+        if (durationNanos <= 0L) {
+            scrollWithToolBarByInScope(value)
+            return@scroll
+        }
+        val startTimeNanos = withFrameNanos { it }
         var playTimeNanos = 0L
         var prevValue = 0f
         while (playTimeNanos < durationNanos) {
-            val valueVector = vectorAnimationSpec.getValueFromNanos(playTimeNanos, vectorConverter.convertToVector(0f), vectorConverter.convertToVector(value), vectorConverter.convertToVector(0f))
-            val newValue = vectorConverter.convertFromVector(valueVector)
+            playTimeNanos = (withFrameNanos { it } - startTimeNanos).coerceIn(0L, durationNanos)
+            val newValue = if (playTimeNanos == durationNanos) value else vectorConverter.convertFromVector(
+                vectorAnimationSpec.getValueFromNanos(playTimeNanos, initialVector, targetVector, initialVelocity)
+            )
             val currentOffset = newValue - prevValue
-            scrollWithToolBarBy(currentOffset)
-            delay(duration)
-            playTimeNanos += duration * millisToNanos
+            scrollWithToolBarByInScope(currentOffset)
             prevValue = newValue
         }
     }
 
     suspend fun LazyListState.animateScrollWithToolBarToItem(index: Int, scrollOffset: Int = 0) {
-        var expectedCount = ANIMATE_SCROLL_TIME / ANIMATE_SCROLL_DURATION
-        while (expectedCount > 0) {
-            if (firstVisibleItemIndex == index && firstVisibleItemScrollOffset == scrollOffset) break
-            val expectedDistance = expectedDistanceTo(index, scrollOffset)
-            if (expectedDistance == 0) break
-            val expectedFrameDistance = expectedDistance.toFloat() / expectedCount
-            expectedCount -= 1
-            scrollWithToolBarBy(expectedFrameDistance)
-            delay(ANIMATE_SCROLL_DURATION)
+        require(index >= 0) { "Index must be non-negative" }
+        scroll {
+            animateScrollWithToolBarToItemInScope(LazyLayoutScrollScope(this@animateScrollWithToolBarToItem, this), index, scrollOffset)
         }
     }
 
-    private fun LazyListState.expectedDistanceTo(index: Int, targetScrollOffset: Int): Int {
-        val visibleItems = layoutInfo.visibleItemsInfo
-        if (visibleItems.isEmpty()) return 0
-        val averageSize = visibleItems.fastSumBy { it.size } / visibleItems.size
-        val indexesDiff = index - firstVisibleItemIndex
-        return (averageSize * indexesDiff) + targetScrollOffset - firstVisibleItemScrollOffset
+    internal suspend fun animateScrollWithToolBarToItemInScope(
+        list: LazyScrollScope,
+        index: Int,
+        scrollOffset: Int
+    ) {
+        require(index >= 0) { "Index must be non-negative" }
+        if (list.itemCount == 0) return
+        var targetIndex = index.coerceAtMost(list.itemCount - 1)
+        if (list.firstVisibleItemIndex == targetIndex && list.firstVisibleItemScrollOffset == scrollOffset) return
+        val startTimeNanos = withFrameNanos { it }
+        var previousTimeNanos = 0L
+        while (previousTimeNanos < ANIMATE_SCROLL_TIME_NANOS) {
+            val elapsedNanos = (withFrameNanos { it } - startTimeNanos).coerceIn(0L, ANIMATE_SCROLL_TIME_NANOS)
+            if (list.itemCount == 0) return
+            targetIndex = index.coerceAtMost(list.itemCount - 1)
+            val expectedDistance = list.calculateDistanceTo(targetIndex, scrollOffset)
+            if (expectedDistance == 0) break
+            val frameFraction = (elapsedNanos - previousTimeNanos).toFloat() /
+                (ANIMATE_SCROLL_TIME_NANOS - previousTimeNanos)
+            with(list) { scrollWithToolBarByInScope(expectedDistance * frameFraction) }
+            previousTimeNanos = elapsedNanos
+        }
+        // Estimates for offscreen items are not exact. Settle only after normal completion,
+        // inside the same scroll session so a user gesture can cancel the entire operation.
+        currentCoroutineContext().ensureActive()
+        if (list.itemCount == 0) return
+        targetIndex = index.coerceAtMost(list.itemCount - 1)
+        val correction = list.calculateDistanceTo(targetIndex, scrollOffset).toFloat()
+        list.snapToItem(targetIndex, scrollOffset)
+        state.onPostScroll(Offset(0f, -correction), Offset.Zero)
+        if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) {
+            state.contentOffset = 0f
+        }
     }
+
     companion object {
-        private const val ANIMATE_SCROLL_DURATION   = 4L
-        private const val ANIMATE_SCROLL_TIME       = 100L
+        private const val ANIMATE_SCROLL_TIME_NANOS = 100_000_000L
     }
 }
 
@@ -366,7 +410,13 @@ fun CollapsingToolBarLayout(
             modifier = Modifier
                 .fillMaxWidth()
                 .wrapContentHeight(align = Alignment.Top, unbounded = true)
-                .then(if (!updateToolBarHeightManually) Modifier.height(state.toolBarHeight) else Modifier)
+                .then(if (!updateToolBarHeightManually) Modifier.layout { measurable, constraints ->
+                    val height = state.toolBarHeight.roundToPx().coerceIn(constraints.minHeight, constraints.maxHeight)
+                    val placeable = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+                    layout(placeable.width, placeable.height) {
+                        placeable.placeRelative(0, 0)
+                    }
+                } else Modifier)
         ) {
             toolBarScope.toolbar()
         }
@@ -417,15 +467,9 @@ internal fun Modifier.topStretchEffect(
 ) = composed {
     val topOverPullState = rememberTopOverPullState()
     val overStretchScale = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        snapshotFlow { topOverPullState.overPullDistance.coerceAtLeast(0f) }.collect { overPullDistance ->
-            val nextScale = overPullDistance * stretchMultiplier
-            if (nextScale == 0f && overStretchScale.value != 0f) {
-                overStretchScale.animateTo(targetValue = 0f, animationSpec = tween(250))
-            } else {
-                overStretchScale.snapTo(nextScale)
-            }
-        }
+    LaunchedEffect(stretchMultiplier) {
+        snapshotFlow { topOverPullState.overPullDistance.coerceAtLeast(0f) }
+            .collectStretchScale(overStretchScale, stretchMultiplier)
     }
     return@composed this
         .topOverPull(topOverPullState)
@@ -441,15 +485,9 @@ internal fun Modifier.bottomStretchEffect(
 ) = composed {
     val bottomOverPullState = rememberBottomOverPullState()
     val overStretchScale = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        snapshotFlow { bottomOverPullState.overPullDistance.coerceAtLeast(0f) }.collect { overPullDistance ->
-            val nextScale = overPullDistance * stretchMultiplier
-            if (nextScale == 0f && overStretchScale.value != 0f) {
-                overStretchScale.animateTo(targetValue = 0f, animationSpec = tween(250))
-            } else {
-                overStretchScale.snapTo(nextScale)
-            }
-        }
+    LaunchedEffect(stretchMultiplier) {
+        snapshotFlow { bottomOverPullState.overPullDistance.coerceAtLeast(0f) }
+            .collectStretchScale(overStretchScale, stretchMultiplier)
     }
     return@composed this
         .bottomOverPull(bottomOverPullState)
@@ -461,3 +499,17 @@ internal fun Modifier.bottomStretchEffect(
 }
 
 internal const val STRETCH_MULTIPLIER = 0.00003f
+
+internal suspend fun Flow<Float>.collectStretchScale(
+    scale: Animatable<Float, androidx.compose.animation.core.AnimationVector1D>,
+    multiplier: Float
+) {
+    collectLatest { distance ->
+        val nextScale = distance * multiplier
+        if (nextScale == 0f && scale.value != 0f) {
+            scale.animateTo(0f, animationSpec = tween(250))
+        } else {
+            scale.snapTo(nextScale)
+        }
+    }
+}
