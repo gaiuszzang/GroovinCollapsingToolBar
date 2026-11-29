@@ -13,7 +13,11 @@ version = publicationVersion
 
 android {
     namespace = 'io.groovin.collapsingtoolbar'
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
     defaultConfig {
         minSdk = 24
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
